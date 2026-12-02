@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# author-update   safely pull the latest CoAuthor engine and agent-kit from GitHub.
+set -euo pipefail
+
+ENGINE="${COAUTHOR_ENGINE:-/workspace/coauthor}"
+KIT="${COAUTHOR_KIT:-/workspace/coauthor-kit}"
+
+update_repo() {
+  local label="$1" dir="$2"
+  echo "== Updating ${label} (${dir})"
+  if [ ! -d "${dir}/.git" ]; then
+    echo "  SKIP ${dir} is not a git clone."
+    return 0
+  fi
+  if [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
+    echo "  WARN ${dir} has uncommitted local changes; skipping pull so nothing is overwritten."
+    return 0
+  fi
+  if git -C "$dir" pull --ff-only; then
+    echo "  OK   ${label} is up to date ($(git -C "$dir" rev-parse --short HEAD))."
+  else
+    echo "  WARN Could not fast-forward ${label}; check 'git -C ${dir} status'."
+  fi
+}
+
+update_repo "CoAuthor engine" "$ENGINE"
+echo
+update_repo "CoAuthor agent kit" "$KIT"
+
+if [ -f "${KIT}/kit-version" ]; then
+  echo
+  echo "Master kit version: $(cat "${KIT}/kit-version")"
+fi
+
+echo
+if [ -f "tools/operator/kit-sync.mjs" ]; then
+  echo "To sync the updated kit into this course workspace, run:"
+  echo "  node tools/operator/kit-sync.mjs --apply"
+else
+  echo "To sync the updated kit into an existing course folder, cd into it and run:"
+  echo "  node tools/operator/kit-sync.mjs --apply"
+fi
+echo "To update an AI harness (e.g. OpenCode), run: setup-harnesses opencode"

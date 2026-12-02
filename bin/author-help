@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# author-help   print the CoAuthor authoring container quick reference.
+cat /opt/author/bin/HELP.txt

@@ -1,0 +1,29 @@
+# CoAuthor authoring container (Linux, macOS, and Windows via WSL2).
+# Put this file in an empty folder (e.g. ~/coauthor).
+# On Windows, keep this folder inside WSL (~/coauthor), never on C:\.
+#
+#   mkdir -p home work
+#   docker compose up -d
+#   docker compose exec author bash
+#   docker compose down
+#
+# Override the image locally while testing:
+#   COAUTHOR_IMAGE=coauthor-container:test docker compose up -d
+name: coauthor-author
+services:
+  author:
+    image: ${COAUTHOR_IMAGE:-ghcr.io/coauthor-ed/coauthor-container:v1}
+    hostname: coauthor
+    volumes:
+      # Harness installs, logins (OpenCode, Claude Code, Codex, Antigravity),
+      # and shell history. Keep this folder private: never commit or share it.
+      - ./home:/home/ubuntu
+      # Engine (coauthor), kit (coauthor-kit), and your course repositories.
+      - ./work:/workspace
+    ports:
+      # 127.0.0.1 only: reachable from this computer, not from the LAN.
+      - "127.0.0.1:9050:9050"   # kit dashboard + lesson preview
+      - "127.0.0.1:1455:1455"   # Codex login callback
+    shm_size: 1gb               # Chromium needs more than the 64 MB default
+    stdin_open: true
+    tty: true

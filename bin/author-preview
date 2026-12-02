@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# author-preview [extra preview.mjs flags...]
+# Starts the CoAuthor preview & review dashboard bound for Docker port forwarding
+# (0.0.0.0:9050 -> host http://localhost:9050/dashboard.html) serving /workspace/coauthor.
+set -euo pipefail
+
+ENGINE="${COAUTHOR_ENGINE:-/workspace/coauthor}"
+
+if [ ! -f "tools/operator/preview.mjs" ]; then
+  echo "Run author-preview from inside a course folder (missing tools/operator/preview.mjs here: $(pwd))." >&2
+  found=()
+  for d in /workspace/*/; do
+    [ -f "${d}tools/operator/preview.mjs" ] && found+=("${d%/}")
+  done
+  if [ "${#found[@]}" -gt 0 ]; then
+    echo "Course folder(s) in /workspace:" >&2
+    for d in "${found[@]}"; do
+      echo "  cd ${d} && author-preview" >&2
+    done
+  else
+    echo "Create one first with: author-start <course-name>" >&2
+  fi
+  exit 1
+fi
+
+if [ ! -f "${ENGINE}/index.html" ]; then
+  echo "WARNING: CoAuthor engine not found at ${ENGINE} (set COAUTHOR_ENGINE or clone coauthor-ed/coauthor)." >&2
+fi
+
+echo "Starting preview server..."
+echo "  Open in your browser: http://localhost:9050/dashboard.html"
+echo "  Command: node tools/operator/preview.mjs --lan --no-discovery --serve-engine ${ENGINE} $*"
+echo
+exec node tools/operator/preview.mjs --lan --no-discovery --serve-engine "$ENGINE" "$@"

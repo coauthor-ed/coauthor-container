@@ -1,0 +1,22 @@
+CoAuthor authoring container commands
+  author-start [course-name]     create a new course repo (or add a chapter bundle if inside one)
+  author-preview                 start the preview & review dashboard (http://localhost:9050/dashboard.html)
+  author-update                  pull the latest CoAuthor engine & kit from GitHub
+  author-selftest                check tools, Chromium, fonts, mounts, engine & kit
+  setup-harnesses <name> ...     install or update AI tools (opencode, claude, codex, antigravity, all)
+  author-help                    print this quick reference
+
+Mounted folders (persisted on your host)
+  /workspace            -> ./work            (coauthor engine, coauthor-kit, your course repos)
+  /workspace/incoming   -> ./work/incoming   (drop chapter PDFs here; pass bare filenames to author-start)
+  /home/ubuntu          -> ./home            (AI tool installs and logins -- keep private, never commit/share)
+
+Inside OpenCode (run `opencode` from your course folder):
+  /kit-status            show bundle progress, parked scenes, and pause state
+  /kit-next [args]       run next single step (Stage 1a, `/kit-next --interactive` for 1b, Stage 4)
+  /kit-lesson L01        complete one lesson end-to-end (Stage 2, build, verify, look)
+  /kit-continue          resume after a quota pause or next-day restart
+  /kit-revise            apply accepted browser review notes from author-preview
+  /kit-orch [args]       run custom orchestrate.mjs options (e.g. --only, --bank, --auto)
+
+Docs: https://coauthor-ed.github.io/contribute/

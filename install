@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+# CoAuthor authoring container installer (host-side: Linux/Ubuntu, macOS, or Windows WSL2).
+#
+# Usage:
+#   curl -fsSL https://coauthor-ed.github.io/v1/install | bash
+#
+# Or inspect first, then run:
+#   curl -fsSL https://coauthor-ed.github.io/v1/install -o install.sh
+#   less install.sh
+#   bash install.sh
+#
+# Options (pass via `... | bash -s -- <flags>` or `bash install.sh <flags>`):
+#   --dir <path>         Install directory (default: ~/coauthor; on WSL, never /mnt/c)
+#   --image <ref>        Docker image (default: ghcr.io/coauthor-ed/coauthor-container:v1)
+#   --no-pull            Skip `docker compose pull` (useful when testing a locally built image)
+#   --harnesses <list>   Comma-separated: opencode,claude,codex,antigravity,all,none
+#   --skip-clone         Skip cloning coauthor and coauthor-kit
+#   --yes                Non-interactive (skip prompts; implies --harnesses none if unset)
+#   -h, --help           Show this help
+
+set -euo pipefail
+
+main() {
+DEFAULT_IMAGE="ghcr.io/coauthor-ed/coauthor-container:v1"
+ENGINE_REPO="https://github.com/coauthor-ed/coauthor.git"
+KIT_REPO="https://github.com/coauthor-ed/coauthor-kit.git"
+
+INSTALL_DIR="${COAUTHOR_DIR:-$HOME/coauthor}"
+IMAGE="${COAUTHOR_IMAGE:-$DEFAULT_IMAGE}"
+NO_PULL=0
+SKIP_CLONE=0
+NON_INTERACTIVE=0
+HARNESSES=""
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+say()  { printf '%s\n' "$*"; }
+hdr()  { printf '\n==> %s\n' "$*"; }
+ok()   { printf '  OK   %s\n' "$*"; }
+warn() { printf '  WARN %s\n' "$*"; }
+info() { printf '  INFO %s\n' "$*"; }
+die()  { printf '  FAIL %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  if [ -f "$0" ]; then
+    sed -n '2,20p' "$0"
+  else
+    cat <<'EOF'
+Usage: bash install [--dir ~/coauthor] [--image <ref>] [--no-pull] [--harnesses <list>] [--skip-clone] [--yes]
+EOF
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir)        [ $# -ge 2 ] || die "--dir needs a path"; INSTALL_DIR="$2"; shift 2 ;;
+    --image)      [ $# -ge 2 ] || die "--image needs a value"; IMAGE="$2"; shift 2 ;;
+    --no-pull)    NO_PULL=1; shift ;;
+    --skip-clone) SKIP_CLONE=1; shift ;;
+    --harnesses)  [ $# -ge 2 ] || die "--harnesses needs a value"; HARNESSES="$2"; shift 2 ;;
+    --yes|-y)     NON_INTERACTIVE=1; shift ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            die "Unknown option: $1 (try --help)" ;;
+  esac
+done
+
+# Expand leading ~ if passed via env or quoted arg
+case "$INSTALL_DIR" in
+  "~")   INSTALL_DIR="$HOME" ;;
+  "~/"*) INSTALL_DIR="$HOME/${INSTALL_DIR#~/}" ;;
+esac
+
+IS_WSL=0
+if [ -r /proc/version ] && grep -qi microsoft /proc/version 2>/dev/null; then
+  IS_WSL=1
+fi
+
+stat_uid() {
+  if stat -c '%u' "$1" >/dev/null 2>&1; then
+    stat -c '%u' "$1"
+  else
+    stat -f '%u' "$1"
+  fi
+}
+
+port_listening_host() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tln 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]"
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+  else
+    curl -sS --max-time 1 "http://127.0.0.1:${port}/" >/dev/null 2>&1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: Host pre-flight checks
+# ---------------------------------------------------------------------------
+hdr "1. Checking host environment"
+
+# Reject Windows NTFS / DrvFS paths under WSL (/mnt/c/...); allow native Linux mounts under /mnt/
+if [ "$IS_WSL" -eq 1 ]; then
+  case "$INSTALL_DIR" in
+    /mnt/[a-zA-Z]|/mnt/[a-zA-Z]/*)
+      die "Install directory '$INSTALL_DIR' is on a Windows drive (/mnt/...). Docker on Windows NTFS is 5-20x slower and breaks Linux permissions. Use a WSL path like ~/coauthor instead."
+      ;;
+  esac
+  ok "Running inside WSL2"
+else
+  ok "Running natively on $(uname -s) ($(uname -m))"
+fi
+
+command -v curl >/dev/null 2>&1 || die "curl is required on the host."
+if ! command -v docker >/dev/null 2>&1; then
+  if [ "$IS_WSL" -eq 1 ]; then
+    die "docker not found. Install Docker Desktop (with WSL2 integration enabled) or Rancher Desktop, then try again."
+  else
+    die "docker not found. Install Docker Engine + docker-compose-v2 (on Ubuntu: sudo apt-get install docker.io docker-compose-v2), then try again."
+  fi
+fi
+
+docker_err="$(docker info 2>&1 >/dev/null || true)"
+if ! docker info >/dev/null 2>&1; then
+  if printf '%s' "$docker_err" | grep -qi 'permission denied'; then
+    die "Permission denied accessing the Docker socket. On Ubuntu/Linux run: sudo usermod -aG docker \$USER (then log out and back in)."
+  elif [ "$IS_WSL" -eq 1 ]; then
+    die "Cannot connect to Docker daemon. Make sure Docker Desktop (or Rancher Desktop) is running and WSL integration is enabled for this distro."
+  else
+    die "Cannot connect to Docker daemon. Start it (e.g. sudo systemctl start docker) and verify 'docker info' works."
+  fi
+fi
+ok "Docker daemon reachable"
+
+if ! docker compose version >/dev/null 2>&1; then
+  if [ "$IS_WSL" -eq 1 ]; then
+    die "Docker Compose v2 ('docker compose') not found. Update Docker Desktop or install docker-compose-v2."
+  else
+    die "Docker Compose v2 ('docker compose') not found. On Ubuntu: sudo apt-get install docker-compose-v2."
+  fi
+fi
+ok "$(docker compose version | head -n1)"
+
+# Disk space check on parent of INSTALL_DIR
+parent_dir="$INSTALL_DIR"
+while [ ! -d "$parent_dir" ] && [ "$parent_dir" != "/" ]; do
+  parent_dir="$(dirname "$parent_dir")"
+done
+avail_kb="$(df -Pk "$parent_dir" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+avail_gb="$(( avail_kb / 1024 / 1024 ))"
+if [ "$avail_gb" -lt 10 ]; then
+  warn "Only ~${avail_gb} GB free at ${parent_dir} (recommend >= 10 GB for the image + courses)."
+else
+  ok "Disk space at ${parent_dir}: ~${avail_gb} GB free"
+fi
+
+# Filesystem type check (Linux/WSL)
+if stat -f -c '%T' "$parent_dir" >/dev/null 2>&1; then
+  fstype="$(stat -f -c '%T' "$parent_dir")"
+  case "$fstype" in
+    v9fs|9p|drvfs)
+      die "Filesystem at ${parent_dir} is '${fstype}' (Windows/9p mount). Use a native Linux path like ~/coauthor."
+      ;;
+    fuseblk|cifs)
+      warn "Filesystem at ${parent_dir} is '${fstype}' (NTFS/network mount). A native Linux filesystem (ext4/btrfs/xfs) like ~/coauthor is strongly recommended."
+      ;;
+    *)
+      ok "Filesystem type: ${fstype}"
+      ;;
+  esac
+fi
+
+# Memory check (Linux/WSL)
+if [ -r /proc/meminfo ]; then
+  mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+  mem_gb="$(( mem_kb / 1024 / 1024 ))"
+  if [ "$mem_gb" -lt 4 ]; then
+    if [ "$IS_WSL" -eq 1 ]; then
+      warn "Available memory is ~${mem_gb} GB (recommend >= 6-8 GB in .wslconfig for Playwright + agents)."
+    else
+      warn "Available memory is ~${mem_gb} GB (recommend >= 6-8 GB for Playwright + agents)."
+    fi
+  else
+    ok "Memory: ~${mem_gb} GB"
+  fi
+fi
+
+# UID check
+HOST_UID="$(id -u)"
+if [ "$HOST_UID" -ne 1000 ]; then
+  warn "Your host UID is ${HOST_UID}, while the container's ubuntu user is UID 1000. Mount writability will be verified in Step 4."
+else
+  ok "Host UID is 1000 (matches container user)"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 2: Prepare folders & compose.yml
+# ---------------------------------------------------------------------------
+hdr "2. Preparing ${INSTALL_DIR}"
+
+# Pre-create ./home and ./work BEFORE `docker compose up` so Docker never
+# auto-creates them owned by root:root.
+mkdir -p "$INSTALL_DIR/home" "$INSTALL_DIR/work/incoming"
+ok "Created/verified ${INSTALL_DIR}/home and ${INSTALL_DIR}/work/incoming"
+
+COMPOSE_FILE="$INSTALL_DIR/compose.yml"
+COMPOSE_TMP="$INSTALL_DIR/.compose.yml.tmp.$$"
+cat > "$COMPOSE_TMP" <<'EOF'
+# CoAuthor authoring container (Linux, macOS, and Windows via WSL2).
+# On Windows, keep this folder inside WSL (e.g. ~/coauthor), never on C:\.
+#
+#   docker compose up -d
+#   docker compose exec author bash
+#   docker compose down
+name: coauthor-author
+services:
+  author:
+    image: ${COAUTHOR_IMAGE:-ghcr.io/coauthor-ed/coauthor-container:v1}
+    hostname: coauthor
+    volumes:
+      # Harness installs, logins (OpenCode, Claude Code, Codex, Antigravity),
+      # and shell history. Keep this folder private: never commit or share it.
+      - ./home:/home/ubuntu
+      # Engine (coauthor), kit (coauthor-kit), and your course repositories.
+      - ./work:/workspace
+    ports:
+      # 127.0.0.1 only: reachable from this computer, not from the LAN.
+      - "127.0.0.1:9050:9050"   # kit dashboard + lesson preview
+      - "127.0.0.1:1455:1455"   # Codex login callback
+    shm_size: 1gb               # Chromium needs more than the 64 MB default
+    stdin_open: true
+    tty: true
+EOF
+
+if [ -f "$COMPOSE_FILE" ] && ! cmp -s "$COMPOSE_FILE" "$COMPOSE_TMP"; then
+  cp "$COMPOSE_FILE" "${COMPOSE_FILE}.bak"
+  warn "Existing compose.yml differed; backed up to ${COMPOSE_FILE}.bak"
+fi
+mv "$COMPOSE_TMP" "$COMPOSE_FILE"
+ok "Wrote ${COMPOSE_FILE}"
+
+# Write .env if a custom image was specified (or clear stale override when default)
+if [ "$IMAGE" != "$DEFAULT_IMAGE" ]; then
+  printf 'COAUTHOR_IMAGE=%s\n' "$IMAGE" > "$INSTALL_DIR/.env"
+  info "Using custom image via .env: ${IMAGE}"
+elif [ -f "$INSTALL_DIR/.env" ]; then
+  rm -f "$INSTALL_DIR/.env"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 3: Pull & start container
+# ---------------------------------------------------------------------------
+hdr "3. Pulling and starting container (${IMAGE})"
+
+cd "$INSTALL_DIR"
+
+# Warn before starting if ports are already occupied by something OTHER than our container
+container_running=0
+if docker compose ps --status running --services 2>/dev/null | grep -qx 'author'; then
+  container_running=1
+fi
+if [ "$container_running" -eq 0 ]; then
+  for p in 9050 1455; do
+    if port_listening_host "$p"; then
+      warn "Host port 127.0.0.1:${p} is already in use by another process. Starting the container may fail to bind port ${p}."
+    fi
+  done
+fi
+
+if [ "$NO_PULL" -eq 0 ]; then
+  info "Downloading image (first pull is ~1 GB; subsequent pulls reuse cached layers)..."
+  docker compose pull || die "Failed to pull ${IMAGE}. Check your internet connection or pass --no-pull if testing a local image."
+  ok "Image pulled"
+else
+  info "Skipping pull (--no-pull)"
+fi
+
+docker compose up -d || die "docker compose up -d failed (check port conflicts on 9050 / 1455 above)."
+
+# Wait briefly for container to be running and entrypoint seeding to settle
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if docker compose ps --status running --services 2>/dev/null | grep -qx 'author'; then
+    break
+  fi
+  sleep 0.5
+done
+docker compose ps --status running --services 2>/dev/null | grep -qx 'author' \
+  || die "Container 'author' is not running. Check: cd ${INSTALL_DIR} && docker compose logs"
+ok "Container 'author' is running"
+
+# ---------------------------------------------------------------------------
+# Step 4: End-to-end sanity checks (mounts, permissions, ports, selftest)
+# ---------------------------------------------------------------------------
+hdr "4. Running sanity checks (mounts, permissions, ports, tools)"
+
+# 4a. Bidirectional mount & permissions round-trip
+TOKEN="coauthor-check-$$-$(date +%s)"
+HOST_SENTINEL="$INSTALL_DIR/work/.host-mount-check-$$"
+WORK_WRITE="$INSTALL_DIR/work/.container-write-check-$$"
+HOME_WRITE="$INSTALL_DIR/home/.container-write-check-$$"
+
+cleanup_sentinels() {
+  rm -f "$HOST_SENTINEL" "$WORK_WRITE" "$HOME_WRITE" 2>/dev/null || true
+}
+trap cleanup_sentinels EXIT
+
+printf '%s\n' "$TOKEN" > "$HOST_SENTINEL"
+
+docker compose exec -T author bash -c "
+  set -euo pipefail
+  [ -r '/workspace/.host-mount-check-$$' ] || { echo 'host sentinel not visible in /workspace'; exit 1; }
+  got=\$(cat '/workspace/.host-mount-check-$$')
+  [ \"\$got\" = '${TOKEN}' ] || { echo 'host sentinel content mismatch'; exit 1; }
+  printf '%s\n' '${TOKEN}' > '/workspace/.container-write-check-$$'
+  printf '%s\n' '${TOKEN}' > '/home/ubuntu/.container-write-check-$$'
+" </dev/null || die "Mount/permission check failed inside container. Check: cd ${INSTALL_DIR} && docker compose logs"
+
+[ -f "$WORK_WRITE" ] && [ "$(cat "$WORK_WRITE")" = "$TOKEN" ] \
+  || die "File written to /workspace did not appear in ${INSTALL_DIR}/work."
+[ -f "$HOME_WRITE" ] && [ "$(cat "$HOME_WRITE")" = "$TOKEN" ] \
+  || die "File written to /home/ubuntu did not appear in ${INSTALL_DIR}/home."
+
+w_uid="$(stat_uid "$WORK_WRITE")"
+h_uid="$(stat_uid "$HOME_WRITE")"
+if [ "$w_uid" = "0" ] || [ "$h_uid" = "0" ]; then
+  warn "Files created by the container are owned by root (uid 0) on the host."
+elif [ "$w_uid" != "$HOST_UID" ] || [ "$h_uid" != "$HOST_UID" ]; then
+  warn "File owner UID mismatch (container wrote uid ${w_uid}/${h_uid}, host uid is ${HOST_UID})."
+else
+  ok "Volume mounts & permissions verified (./work and ./home, uid ${HOST_UID})"
+fi
+cleanup_sentinels
+
+# 4b. Host <-> Container port forwarding check (9050, 1455)
+test_port_forward() {
+  local port="$1"
+  local ptoken="COAUTHOR_PORT_${port}_OK_$$"
+
+  # If something inside the container is ALREADY listening on this port (e.g. preview server on re-run),
+  # test direct host reachability without clobbering it.
+  if docker compose exec -T author node -e "
+    const net = require('net');
+    const s = net.connect(${port}, '127.0.0.1');
+    s.on('connect', () => { s.destroy(); process.exit(0); });
+    s.on('error', () => process.exit(1));
+  " </dev/null >/dev/null 2>&1; then
+    if curl -sS --max-time 2 "http://127.0.0.1:${port}/" >/dev/null 2>&1; then
+      ok "Port ${port} already serving inside container and reachable from host"
+      return 0
+    fi
+  fi
+
+  # Start a one-shot HTTP server inside the container (exits right after 1 reply or 8s).
+  docker compose exec -d author node -e "
+    const http = require('http');
+    const s = http.createServer((req, res) => {
+      res.writeHead(200, {'Content-Type': 'text/plain', 'Connection': 'close'});
+      res.end('${ptoken}', () => { s.close(); setTimeout(() => process.exit(0), 100); });
+    });
+    s.on('error', () => process.exit(1));
+    s.listen(${port}, '0.0.0.0');
+    setTimeout(() => process.exit(0), 8000);
+  " </dev/null >/dev/null 2>&1 || return 1
+
+  local got="" i
+  for i in 1 2 3 4 5 6 7 8; do
+    sleep 0.25
+    got="$(curl -fsS --max-time 2 "http://127.0.0.1:${port}/" 2>/dev/null || true)"
+    if [ "$got" = "$ptoken" ]; then
+      sleep 0.2
+      ok "Port ${port} reachable from host (127.0.0.1:${port} -> container:${port})"
+      return 0
+    fi
+  done
+  return 1
+}
+
+port_fail=0
+for p in 9050 1455; do
+  if ! test_port_forward "$p"; then
+    warn "Port ${p} did NOT respond from host 127.0.0.1:${p}. Preview (9050) or Codex login (1455) may be blocked."
+    port_fail=1
+  fi
+done
+
+# Bonus Windows-side reachability check when running inside WSL2
+if [ "$IS_WSL" -eq 1 ] && [ "$port_fail" -eq 0 ] && command -v powershell.exe >/dev/null 2>&1; then
+  if docker compose exec -T author node -e "
+    const net = require('net');
+    const s = net.connect(9050, '127.0.0.1');
+    s.on('connect', () => { s.destroy(); process.exit(0); });
+    s.on('error', () => process.exit(1));
+  " </dev/null >/dev/null 2>&1; then
+    wstatus="$(powershell.exe -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 'http://127.0.0.1:9050/').StatusCode } catch { '' }" </dev/null 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$wstatus" ]; then
+      ok "Windows browser reachability verified (Windows localhost:9050 -> HTTP ${wstatus})"
+    else
+      warn "Could not verify Windows-side localhost:9050 via PowerShell (WSL localhost worked; test http://localhost:9050 in Edge when preview runs)."
+    fi
+  else
+    wtoken="COAUTHOR_WIN_9050_OK_$$"
+    docker compose exec -d author node -e "
+      const http = require('http');
+      const s = http.createServer((req, res) => {
+        res.writeHead(200, {'Content-Type': 'text/plain', 'Connection': 'close'});
+        res.end('${wtoken}', () => { s.close(); setTimeout(() => process.exit(0), 100); });
+      });
+      s.on('error', () => process.exit(1));
+      s.listen(9050, '0.0.0.0');
+      setTimeout(() => process.exit(0), 12000);
+    " </dev/null >/dev/null 2>&1 || true
+    sleep 0.4
+    wgot="$(powershell.exe -NoProfile -Command "try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 'http://127.0.0.1:9050/').Content } catch { '' }" </dev/null 2>/dev/null | tr -d '\r\n' || true)"
+    if [ "$wgot" = "$wtoken" ]; then
+      ok "Windows browser reachability verified (Windows localhost:9050 -> container:9050)"
+    else
+      warn "Could not verify Windows-side localhost:9050 via PowerShell (WSL localhost worked; test http://localhost:9050 in Edge when preview runs)."
+    fi
+  fi
+fi
+
+# 4c. Container internal selftest
+info "Running author-selftest inside container..."
+docker compose exec -T author author-selftest </dev/null \
+  || die "author-selftest failed (see FAIL lines above)."
+
+# ---------------------------------------------------------------------------
+# Step 5: Clone engine and agent-kit
+# ---------------------------------------------------------------------------
+if [ "$SKIP_CLONE" -eq 0 ]; then
+  hdr "5. Cloning CoAuthor engine and agent kit into ${INSTALL_DIR}/work"
+
+  if [ -f "$INSTALL_DIR/work/coauthor/index.html" ]; then
+    ok "Engine already present at /workspace/coauthor (to update: git -C ${INSTALL_DIR}/work/coauthor pull)"
+  else
+    info "Cloning ${ENGINE_REPO} -> /workspace/coauthor ..."
+    docker compose exec -T author git clone --progress --depth 1 "$ENGINE_REPO" /workspace/coauthor </dev/null \
+      || die "Failed to clone ${ENGINE_REPO}"
+    [ -f "$INSTALL_DIR/work/coauthor/index.html" ] || die "Engine clone missing index.html"
+    ok "Cloned engine to /workspace/coauthor"
+  fi
+
+  if [ -f "$INSTALL_DIR/work/coauthor-kit/START-HERE.md" ]; then
+    ok "Agent kit already present at /workspace/coauthor-kit (to update: git -C ${INSTALL_DIR}/work/coauthor-kit pull)"
+  else
+    info "Cloning ${KIT_REPO} -> /workspace/coauthor-kit ..."
+    docker compose exec -T author git clone --progress "$KIT_REPO" /workspace/coauthor-kit </dev/null \
+      || die "Failed to clone ${KIT_REPO}"
+    [ -f "$INSTALL_DIR/work/coauthor-kit/START-HERE.md" ] || die "Kit clone missing START-HERE.md"
+    ok "Cloned agent kit to /workspace/coauthor-kit"
+  fi
+else
+  hdr "5. Skipping engine/kit clone (--skip-clone)"
+fi
+
+# ---------------------------------------------------------------------------
+# Step 6: Select and install AI coding harness(es)
+# ---------------------------------------------------------------------------
+hdr "6. AI coding harness setup"
+
+CHOSEN_ARGS=()
+parse_harness_list() {
+  local raw="$1" item
+  raw="$(printf '%s' "$raw" | tr ',' ' ' | tr '[:upper:]' '[:lower:]')"
+  for item in $raw; do
+    case "$item" in
+      1|opencode)          CHOSEN_ARGS+=("opencode") ;;
+      2|claude|claudecode) CHOSEN_ARGS+=("claude") ;;
+      3|codex)             CHOSEN_ARGS+=("codex") ;;
+      4|antigravity|agy)   CHOSEN_ARGS+=("antigravity") ;;
+      5|all)               CHOSEN_ARGS=("all"); return 0 ;;
+      6|none|skip|"")      ;;
+      *)                   warn "Ignoring unknown harness selection: '$item'" ;;
+    esac
+  done
+}
+
+if [ -n "$HARNESSES" ]; then
+  parse_harness_list "$HARNESSES"
+elif [ "$NON_INTERACTIVE" -eq 1 ]; then
+  info "Non-interactive mode (--yes): skipping harness install (run 'setup-harnesses' inside the container anytime)."
+elif [ -r /dev/tty ]; then
+  say ""
+  say "  Which AI coding harness(es) would you like to install into ./home?"
+  say "    1) OpenCode        (works with free & paid models via OpenRouter, Z.ai, etc.)"
+  say "    2) Claude Code     (Anthropic)"
+  say "    3) Codex           (OpenAI)"
+  say "    4) Antigravity CLI (Google)"
+  say "    5) All of the above"
+  say "    6) Skip for now    (you can run 'setup-harnesses' later)"
+  say ""
+  printf "  Enter choice(s) (e.g. 1 or 1,2 or 6) [1]: " >/dev/tty
+  read -r choice </dev/tty || choice="6"
+  [ -z "$choice" ] && choice="1"
+  parse_harness_list "$choice"
+else
+  info "No interactive terminal (/dev/tty); skipping harness prompt. Pass --harnesses opencode or run 'setup-harnesses' inside the container."
+fi
+
+if [ "${#CHOSEN_ARGS[@]}" -gt 0 ]; then
+  info "Installing: ${CHOSEN_ARGS[*]}"
+  docker compose exec -T author setup-harnesses "${CHOSEN_ARGS[@]}" </dev/null \
+    || warn "One or more harness installs had errors (see above); you can retry inside the container with: setup-harnesses ${CHOSEN_ARGS[*]}"
+else
+  info "No harnesses installed now (run 'setup-harnesses <name>' inside the container anytime)."
+fi
+
+# ---------------------------------------------------------------------------
+# Done
+# ---------------------------------------------------------------------------
+hdr "Setup complete!"
+say ""
+say "  1. Open a shell inside the authoring container:"
+say "       cd ${INSTALL_DIR} && docker compose exec author bash"
+say ""
+say "  2. Inside the container:"
+say "       - Log in to your AI tool (e.g. 'opencode auth login', 'claude', 'codex', or 'agy')."
+say "       - Set your git identity:"
+say "           git config --global user.name \"Your Name\""
+say "           git config --global user.email \"you@example.com\""
+say "       - Run 'author-help' anytime for quick commands."
+say ""
+say "  3. Start authoring with the guide:"
+say "       https://coauthor-ed.github.io/contribute/"
+say ""
+say "  Keep ${INSTALL_DIR}/home private (it stores your AI tool logins)."
+say "  To stop the container later: cd ${INSTALL_DIR} && docker compose down"
+}
+
+main "$@"

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# author-selftest   check tools, Chromium, fonts, mounts, repos, and harnesses.
+# Every line begins with OK, WARN, INFO, --, or FAIL.
+set -u
+
+fail=0
+ok()   { echo "OK   $*"; }
+warn() { echo "WARN $*"; }
+info() { echo "INFO $*"; }
+bad()  { echo "FAIL $*"; fail=1; }
+
+have() {
+  local c="$1"; shift
+  if command -v "$c" >/dev/null 2>&1; then
+    ok "$c $("$@" 2>&1 | head -n1)"
+  else
+    bad "$c missing"
+  fi
+}
+
+echo "== tools"
+have node node --version
+have npm npm --version
+have python3 python3 --version
+have git git --version
+have ffmpeg ffmpeg -version
+have pdftotext pdftotext -v
+have pdftoppm pdftoppm -v
+have convert convert -version
+have rg rg --version
+have gh gh --version
+have zip zip -v
+have jq jq --version
+python3 -c "import PIL, numpy; print(PIL.__version__, numpy.__version__)" >/dev/null 2>&1 \
+  && ok "python PIL + numpy" \
+  || bad "python PIL/numpy import failed"
+python3 -m venv --help >/dev/null 2>&1 \
+  && ok "python3-venv" \
+  || warn "python3-venv missing"
+
+echo "== fonts"
+if command -v fc-list >/dev/null 2>&1; then
+  fc-list | grep -qi devanagari && ok "Devanagari font" || warn "no Devanagari font"
+  fc-list | grep -qi "color emoji" && ok "emoji font" || warn "no emoji font"
+else
+  warn "fc-list not found (font check skipped)"
+fi
+
+echo "== locale & env"
+[ "${LANG:-}" = "C.UTF-8" ] && ok "LANG=C.UTF-8" || warn "LANG=${LANG:-unset}"
+[ "${GEMINI_FORCE_FILE_STORAGE:-}" = "true" ] && ok "GEMINI_FORCE_FILE_STORAGE=true" || warn "GEMINI_FORCE_FILE_STORAGE not set"
+[ "${COAUTHOR_ENGINE:-}" = "/workspace/coauthor" ] && ok "COAUTHOR_ENGINE=/workspace/coauthor" || warn "COAUTHOR_ENGINE=${COAUTHOR_ENGINE:-unset}"
+[ "${NPM_CONFIG_PREFIX:-}" = "/home/ubuntu/.npm-global" ] && ok "NPM_CONFIG_PREFIX=/home/ubuntu/.npm-global" || warn "NPM_CONFIG_PREFIX=${NPM_CONFIG_PREFIX:-unset}"
+
+echo "== browser (headless Chromium)"
+PW_ROOT="${PLAYWRIGHT_DIR:-/usr/lib/node_modules}"
+PW_ROOT="$PW_ROOT" node -e "
+const path = require('path');
+const pw = require(path.join(process.env.PW_ROOT || '/usr/lib/node_modules', 'playwright'));
+(async () => {
+  try {
+    const b = await pw.chromium.launch();
+    const p = await b.newPage();
+    await p.setContent('<p>ok</p>');
+    const txt = await p.textContent('p');
+    if (txt !== 'ok') throw new Error('unexpected content: ' + txt);
+    console.log('OK   chromium ' + b.version());
+    await b.close();
+  } catch (e) {
+    console.log('FAIL chromium: ' + String(e.message || e).split('\n')[0]);
+    process.exitCode = 1;
+  }
+})();" || fail=1
+
+echo "== mounts & permissions"
+mountpoint -q /home/ubuntu && ok "/home/ubuntu mounted" || bad "/home/ubuntu not mounted (see compose.yml)"
+mountpoint -q /workspace && ok "/workspace mounted" || bad "/workspace not mounted (see compose.yml)"
+
+t="/home/ubuntu/.selftest-$$"
+if touch "$t" 2>/dev/null; then rm -f "$t"; ok "/home/ubuntu writable (uid $(id -u))"; else bad "/home/ubuntu not writable by uid $(id -u)"; fi
+
+t="/workspace/.selftest-$$"
+if touch "$t" 2>/dev/null; then rm -f "$t"; ok "/workspace writable (uid $(id -u))"; else bad "/workspace not writable by uid $(id -u)"; fi
+
+echo "== engine & kit"
+[ -f /workspace/coauthor/index.html ] \
+  && ok "engine at /workspace/coauthor" \
+  || warn "engine not found at /workspace/coauthor yet"
+[ -f /workspace/coauthor-kit/START-HERE.md ] \
+  && ok "kit at /workspace/coauthor-kit" \
+  || warn "kit not found at /workspace/coauthor-kit yet"
+
+echo "== harnesses (install with: setup-harnesses <name>)"
+for c in opencode claude codex agy; do
+  if command -v "$c" >/dev/null 2>&1; then
+    ok "$c ($("$c" --version 2>/dev/null | head -n1 || echo 'installed'))"
+  else
+    echo "--   $c not installed"
+  fi
+done
+
+echo "== git identity"
+if [ -n "$(git config --global user.name 2>/dev/null || true)" ] && [ -n "$(git config --global user.email 2>/dev/null || true)" ]; then
+  ok "git user configured ($(git config --global user.name) <$(git config --global user.email)>)"
+else
+  info "git user.name / user.email not set yet (run: git config --global user.name \"Your Name\" && git config --global user.email \"you@example.com\")"
+fi
+
+echo
+[ "$fail" -eq 0 ] && echo "SELFTEST PASS" || echo "SELFTEST FAIL (see FAIL lines above)"
+exit "$fail"

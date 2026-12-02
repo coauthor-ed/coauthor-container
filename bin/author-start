@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# author-start [course-name] [extra start.mjs flags...]
+# - Outside a course repo: scaffolds /workspace/<course-name> from /workspace/coauthor-kit.
+# - Inside an existing course repo: adds a new chapter bundle to the current repo.
+set -euo pipefail
+
+KIT="${COAUTHOR_KIT:-/workspace/coauthor-kit}"
+mkdir -p /workspace/incoming 2>/dev/null || true
+
+# If already inside a course workspace, add a bundle to it directly.
+if [ -f "kit-files.txt" ] && [ -f "tools/operator/start.mjs" ]; then
+  echo "Adding a bundle to current course workspace: $(pwd)"
+  echo "  Tip: drop chapter PDFs in /workspace/incoming (./work/incoming on host) and enter just the filename."
+  echo "  Command: node tools/operator/start.mjs $*"
+  echo
+  exec node tools/operator/start.mjs "$@"
+fi
+
+if [ ! -f "${KIT}/tools/operator/start.mjs" ]; then
+  echo "CoAuthor kit not found at ${KIT}." >&2
+  echo "Clone it first: git clone https://github.com/coauthor-ed/coauthor-kit.git ${KIT}" >&2
+  exit 1
+fi
+
+# Check whether caller already passed --into
+has_into=0
+for a in "$@"; do
+  [ "$a" = "--into" ] && has_into=1
+done
+
+INTO=""
+if [ "$has_into" -eq 0 ]; then
+  if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+    name="$1"; shift
+  else
+    printf "New course folder name under /workspace (e.g. grade10-science): "
+    read -r name
+    [ -n "$name" ] || { echo "Aborted (no folder name given)." >&2; exit 1; }
+  fi
+  case "$name" in
+    /*|./*|../*) INTO="$name" ;;
+    *)           INTO="/workspace/${name}" ;;
+  esac
+fi
+
+echo "Tip: drop chapter PDFs in /workspace/incoming (./work/incoming on host) and enter just the filename."
+if [ -n "$INTO" ]; then
+  echo "  Command: node ${KIT}/tools/operator/start.mjs --from ${KIT} --into ${INTO} $*"
+  echo
+  exec node "${KIT}/tools/operator/start.mjs" --from "$KIT" --into "$INTO" "$@"
+else
+  echo "  Command: node ${KIT}/tools/operator/start.mjs --from ${KIT} $*"
+  echo
+  exec node "${KIT}/tools/operator/start.mjs" --from "$KIT" "$@"
+fi

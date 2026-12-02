@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# setup-harnesses <opencode|claude|codex|antigravity|all> ...
+# Installs AI coding harnesses from each vendor's own installer into the mounted
+# home (/home/ubuntu), so binaries and logins persist on the host in ./home and
+# are never baked into the public container image. Run again anytime to update.
+set -u
+
+if [ $# -eq 0 ]; then
+  echo "usage: setup-harnesses opencode|claude|codex|antigravity|all ..."
+  exit 2
+fi
+
+if [ ! -w "$HOME" ]; then
+  echo "FAIL $HOME is not writable by uid $(id -u). Fix ./home mount permissions first." >&2
+  exit 1
+fi
+
+want=" $* "
+case "$want" in *" all "*) want=" opencode claude codex antigravity ";; esac
+
+fail=0
+step() { echo; echo "== $1"; }
+check() {
+  if command -v "$1" >/dev/null 2>&1; then
+    echo "OK   $1 -> $("$1" --version 2>/dev/null | head -n1)"
+  else
+    echo "FAIL $1 not found on PATH ($PATH)"
+    fail=1
+  fi
+}
+
+# Stream installer output live and print a 10s heartbeat during quiet downloads
+# (e.g. Claude Code's silent ~150 MB binary fetch under non-TTY `docker compose exec -T`).
+run_with_heartbeat() {
+  local label="$1"; shift
+  echo "Installing ${label} (downloading; this may take 1-2 minutes)..."
+  "$@" &
+  local pid=$!
+  local elapsed=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1
+    elapsed=$((elapsed + 1))
+    if [ $((elapsed % 10)) -eq 0 ] && kill -0 "$pid" 2>/dev/null; then
+      echo "  ... still installing ${label} (${elapsed}s elapsed)"
+    fi
+  done
+  wait "$pid"
+}
+
+case "$want" in *" opencode "*)
+  step "OpenCode v2 (opencode.ai)"
+  run_with_heartbeat "OpenCode v2" bash -c 'set -o pipefail; curl -fsSL https://opencode.ai/v2/install | bash' || fail=1
+  check opencode
+  ;;
+esac
+
+case "$want" in *" claude "*)
+  step "Claude Code (claude.ai)"
+  run_with_heartbeat "Claude Code" bash -c 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash' || fail=1
+  check claude
+  ;;
+esac
+
+case "$want" in *" codex "*)
+  step "Codex (npm @openai/codex)"
+  mkdir -p "$HOME/.npm-global"
+  run_with_heartbeat "Codex" npm install -g --no-audit --no-fund --prefix "$HOME/.npm-global" @openai/codex || fail=1
+  check codex
+  ;;
+esac
+
+case "$want" in *" antigravity "*)
+  step "Antigravity CLI (antigravity.google)"
+  run_with_heartbeat "Antigravity CLI" bash -c 'set -o pipefail; curl -fsSL https://antigravity.google/cli/install.sh | bash' || fail=1
+  check agy
+  ;;
+esac
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "Done. Log in to your chosen tool(s) inside the container."
+  echo "Credentials stay in ./home on your machine -- keep ./home private."
+else
+  echo "Some installs failed; see the lines above."
+fi
+exit "$fail"

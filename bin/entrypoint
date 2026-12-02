@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Container entrypoint: verify mounts/permissions, seed /home/ubuntu once, then exec CMD.
+set -u
+
+H=/home/ubuntu
+W=/workspace
+MY_UID="$(id -u)"
+MY_GID="$(id -g)"
+
+warn() { echo "WARNING: $*" >&2; }
+info() { echo "INFO: $*" >&2; }
+
+check_mount() {
+  local dir="$1" host_hint="$2"
+  if ! mountpoint -q "$dir"; then
+    warn "$dir is not mounted from the host: data written here will be lost when the container is removed (see compose.yml)."
+    return 0
+  fi
+
+  if [ -w "$dir" ]; then
+    return 0
+  fi
+
+  # Common trap: Docker auto-created the host bind-mount folder as root:root (0:0)
+  # because `mkdir -p home work` was not run before `docker compose up -d`.
+  local owner_uid owner_gid
+  owner_uid="$(stat -c '%u' "$dir" 2>/dev/null || echo '?')"
+  owner_gid="$(stat -c '%g' "$dir" 2>/dev/null || echo '?')"
+  if [ "$owner_uid" = "0" ] && [ "$owner_gid" = "0" ]; then
+    info "$dir is owned by root:root (likely auto-created by Docker); fixing ownership to ${MY_UID}:${MY_GID}."
+    if sudo chown "${MY_UID}:${MY_GID}" "$dir" 2>/dev/null && [ -w "$dir" ]; then
+      return 0
+    fi
+  fi
+
+  warn "$dir is not writable by uid ${MY_UID} (owned by ${owner_uid}:${owner_gid})."
+  warn "On the host (WSL/Linux), run: sudo chown -R ${MY_UID}:${MY_GID} ${host_hint}"
+}
+
+check_mount "$H" "./home"
+check_mount "$W" "./work"
+
+# Seed a freshly mounted /home/ubuntu once (marker keeps re-starts idempotent).
+if [ -w "$H" ] && [ ! -f "$H/.coauthor-seeded" ]; then
+  cp -n /etc/skel/.bashrc /etc/skel/.profile "$H/" 2>/dev/null || true
+
+  if ! grep -q '# --- coauthor authoring container ---' "$H/.bashrc" 2>/dev/null; then
+    cat >> "$H/.bashrc" <<'EOF'
+
+# --- coauthor authoring container ---
+export HOME=/home/ubuntu
+export COAUTHOR_ENGINE=/workspace/coauthor
+export PLAYWRIGHT_DIR=/usr/lib/node_modules
+export PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+export NPM_CONFIG_PREFIX="$HOME/.npm-global"
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.npm-global/bin:/opt/author/bin:$PATH"
+PS1='\[\e[32m\]coauthor\[\e[0m\]:\[\e[34m\]\W\[\e[0m\]$ '
+EOF
+  fi
+
+  mkdir -p "$H/.local/bin" "$H/.local/share" "$H/.npm-global/bin" \
+           "$H/.config" "$H/.claude" "$H/.codex" "$H/.gemini"
+
+  # Prevent CRLF line-ending issues and cross-UID "dubious ownership" git errors.
+  git config --global core.autocrlf >/dev/null 2>&1 || git config --global core.autocrlf input
+  git config --global --get-all safe.directory 2>/dev/null | grep -qx '\*' \
+    || git config --global --add safe.directory '*'
+
+  touch "$H/.coauthor-seeded"
+fi
+
+[ -w "$W" ] && mkdir -p "$W/incoming" 2>/dev/null || true
+
+exec "$@"
